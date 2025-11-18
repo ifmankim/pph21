@@ -1,6 +1,6 @@
 import uvicorn
 from fastapi import FastAPI, UploadFile, File, Request, HTTPException, Query
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
 import pandas as pd
@@ -8,11 +8,17 @@ import numpy as np
 import os
 import re
 import shutil
+import io
 from datetime import datetime
 from typing import Optional
 
 # Inisialisasi App
 app = FastAPI(title="Payroll PPh21 Processor")
+
+# --- KONFIGURASI ---
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+UPLOAD_FOLDER = os.path.join(BASE_DIR, 'uploads')
+OUTPUT_FOLDER = os.path.join(BASE_DIR, 'output')
 
 # Konfigurasi Folder
 UPLOAD_FOLDER = 'uploads'
@@ -22,6 +28,13 @@ os.makedirs(OUTPUT_FOLDER, exist_ok=True)
 
 # Setup Template (Pastikan ada folder 'templates' berisi index.html)
 templates = Jinja2Templates(directory="templates")
+
+# Nama file output sebagai konstanta
+SUMMARY_FILENAME = "output_pph21_bulanan.xlsx"
+TEMPLATE_FILENAME = "output_pph21_template_harian.xlsx"
+DETAIL_FILENAME = "output_pph21_detail.xlsx"
+INPUT_TEMPLATE_FILENAME = "template_input_payroll.xlsx"
+
 
 # --- BAGIAN LOGIC (TIDAK BERUBAH DARI CODE LAMA) ---
 
@@ -273,19 +286,19 @@ async def upload(file: UploadFile = File(...)):
             'Total Pendapatan Bulanan', 'Rata-rata Per Hari', 'PPh21 Bulanan', 
             'PPh21 Rata-rata Per Hari', 'Metode Perhitungan', 'Status'
         ]
-        export_summary.sort_values(['Bulan', 'Nama']).to_excel(os.path.join(OUTPUT_FOLDER, 'output_pph21_bulanan.xlsx'), index=False)
+        export_summary.sort_values(['Bulan', 'Nama']).to_excel(os.path.join(OUTPUT_FOLDER, SUMMARY_FILENAME), index=False)
 
         # 2. Template Harian
         daily_rows = create_pph21_daily_template(monthly_grouped)
         pd.DataFrame(daily_rows or [], columns=['Bulan', 'Hari_ke', 'Nama', 'ID', 'Hub', 'Gaji_Hari', 'PPh_per_hari', 'Metode']).to_excel(
-            os.path.join(OUTPUT_FOLDER, 'output_pph21_template_harian.xlsx'), index=False
+            os.path.join(OUTPUT_FOLDER, TEMPLATE_FILENAME), index=False
         )
 
         # 3. Detail
         detail_rows = []
         for _, row in monthly_grouped.iterrows():
             dist = row['Distribusi_Info']
-            for day_idx in range(dist['hk']):
+            for day_idx in range(int(dist['hk'])):
                 detail_rows.append({
                     'Bulan': row['Bulan_Display'], 'Nama': row['Nama'], 'ID Driver': row['ID Driver'],
                     'Hub': row['Hub'], 'Area': row['Area'], 'Hari_ke': day_idx + 1,
@@ -296,7 +309,7 @@ async def upload(file: UploadFile = File(...)):
                     'Metode_Perhitungan': row['Calculation_Method'], 'Status': row['Status']
                 })
         pd.DataFrame(detail_rows).sort_values(['Bulan', 'Nama', 'Hari_ke']).to_excel(
-            os.path.join(OUTPUT_FOLDER, 'output_pph21_detail.xlsx'), index=False
+            os.path.join(OUTPUT_FOLDER, DETAIL_FILENAME), index=False
         )
 
         return JSONResponse({
@@ -313,57 +326,51 @@ async def upload(file: UploadFile = File(...)):
         print(traceback.format_exc())
         raise HTTPException(status_code=500, detail=f"Error processing file: {str(e)}")
 
+async def create_excel_response(filepath: str, default_filename: str, bulan: Optional[str] = None):
+    """Helper untuk membaca, memfilter (jika perlu), dan mengirim file Excel."""
+    if not os.path.exists(filepath):
+        raise HTTPException(status_code=404, detail=f"File not found: {default_filename}")
+
+    if not bulan or bulan == 'all':
+        return FileResponse(filepath, filename=default_filename)
+
+    try:
+        df = pd.read_excel(filepath)
+        if 'Bulan' not in df.columns:
+            raise HTTPException(status_code=400, detail="Column 'Bulan' not found for filtering.")
+        
+        df_filtered = df[df['Bulan'] == bulan]
+        
+        # Buat file di memori
+        output = io.BytesIO()
+        with pd.ExcelWriter(output, engine='xlsxwriter') as writer:
+            df_filtered.to_excel(writer, index=False)
+        output.seek(0)
+        
+        filtered_filename = f'{default_filename.split(".")[0]}_{bulan.replace(" ", "_")}.xlsx'
+        
+        return StreamingResponse(
+            output,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f"attachment; filename={filtered_filename}"}
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error creating filtered file: {str(e)}")
+
 @app.get('/download')
 async def download(bulan: Optional[str] = Query(None)):
-    filepath = os.path.join(OUTPUT_FOLDER, 'output_pph21_bulanan.xlsx')
-    
-    if bulan and bulan != 'all':
-        try:
-            df = pd.read_excel(filepath)
-            df_filtered = df[df['Bulan'] == bulan]
-            
-            temp_filename = f'output_pph21_bulanan_{bulan.replace(" ", "_")}.xlsx'
-            temp_filepath = os.path.join(OUTPUT_FOLDER, temp_filename)
-            df_filtered.to_excel(temp_filepath, index=False)
-            
-            return FileResponse(temp_filepath, filename=temp_filename)
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=str(e))
-    
-    return FileResponse(filepath, filename="output_pph21_bulanan.xlsx")
+    filepath = os.path.join(OUTPUT_FOLDER, SUMMARY_FILENAME)
+    return await create_excel_response(filepath, SUMMARY_FILENAME, bulan)
 
 @app.get('/download-template')
 async def download_template(bulan: Optional[str] = Query(None)):
-    filepath = os.path.join(OUTPUT_FOLDER, 'output_pph21_template_harian.xlsx')
-    if bulan and bulan != 'all':
-        try:
-            df = pd.read_excel(filepath)
-            if 'Bulan' in df.columns:
-                df_filtered = df[df['Bulan'] == bulan]
-                temp_filename = f'output_pph21_template_harian_{bulan.replace(" ", "_")}.xlsx'
-                temp_filepath = os.path.join(OUTPUT_FOLDER, temp_filename)
-                df_filtered.to_excel(temp_filepath, index=False)
-                return FileResponse(temp_filepath, filename=temp_filename)
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=str(e))
-            
-    return FileResponse(filepath, filename="output_pph21_template_harian.xlsx")
+    filepath = os.path.join(OUTPUT_FOLDER, TEMPLATE_FILENAME)
+    return await create_excel_response(filepath, TEMPLATE_FILENAME, bulan)
 
 @app.get('/download-detail')
 async def download_detail(bulan: Optional[str] = Query(None)):
-    filepath = os.path.join(OUTPUT_FOLDER, 'output_pph21_detail.xlsx')
-    if bulan and bulan != 'all':
-        try:
-            df = pd.read_excel(filepath)
-            df_filtered = df[df['Bulan'] == bulan]
-            temp_filename = f'output_pph21_detail_{bulan.replace(" ", "_")}.xlsx'
-            temp_filepath = os.path.join(OUTPUT_FOLDER, temp_filename)
-            df_filtered.to_excel(temp_filepath, index=False)
-            return FileResponse(temp_filepath, filename=temp_filename)
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=str(e))
-            
-    return FileResponse(filepath, filename="output_pph21_detail.xlsx")
+    filepath = os.path.join(OUTPUT_FOLDER, DETAIL_FILENAME)
+    return await create_excel_response(filepath, DETAIL_FILENAME, bulan)
 
 @app.get('/download-input-template')
 async def download_input_template():
@@ -371,15 +378,14 @@ async def download_input_template():
         columns = ['Periode', 'Hub', 'Area', 'Driver Name', 'ID Driver', 'Attendence', 'Total Basic Commission']
         df = pd.DataFrame(columns=columns)
         df.loc[0] = ['Juni 2025', 'Jakarta', 'Jakarta Selatan', 'Contoh Nama', 'DRV001', 25, 15000000]
-        
-        filename = 'template_input_payroll.xlsx'
-        filepath = os.path.join(OUTPUT_FOLDER, filename)
+
+        filepath = os.path.join(OUTPUT_FOLDER, INPUT_TEMPLATE_FILENAME)
         df.to_excel(filepath, index=False)
         
-        return FileResponse(filepath, filename=filename)
+        return FileResponse(filepath, filename=INPUT_TEMPLATE_FILENAME)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-# Untuk menjalankan: uvicorn main:app --reload
+# Untuk menjalankan: uvicorn app:app --reload
 if __name__ == "__main__":
-    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
+    uvicorn.run("app:app", host="127.0.0.1", port=8000, reload=True)
